@@ -335,6 +335,22 @@ ok "watch: an expired sign-in whose last numbers were full is not lent (Claude C
 ccp use 1 >/dev/null; cp "$T/cred4c" "$P/acct-4/.credentials.json"; cp "$T/cred5" "$P/acct-5/.credentials.json"
 rm -f "$P/benched" "$P/asked" "$P/stuck" "$P/slot" "$P/moved"; setcred tok-1
 
+# the login in use is gone (signed out, or it reached its time limit and Claude Code could not renew it): nothing answers
+# there, so a signed-in account takes over, and going back by hand to sign in again is left alone for a while
+ccp watch --once --at 99 >/dev/null
+echo '{"claudeAiOauth":{"refreshToken":"","expiresAt":0}}' > "$HOME/.claude/.credentials.json"
+out="$(ccp watch --once --at 99)"
+ok "watch: when the login in use is gone, a signed-in account takes over and it says how to sign in again" 'has "$out" "#1 me@x.com'"'"'s login is gone (sign in again: ccp use 1, then claude auth login)" && has "$out" "Claude Code now uses #" && grep -q "^acct-" "$P/slot"'
+ccp use 1 >/dev/null
+out="$(ccp watch --once --at 99)"
+ok "watch: going back by hand to the account whose login is gone is left alone (time to sign in again)" '! grep -q "^acct-" "$P/slot" 2>/dev/null && ! has "$out" "now uses" 2>/dev/null'
+out="$(CCP_GONE_WAIT=-1 ccp watch --once --at 99)"
+ok "watch: left on the account whose login is gone for too long, a signed-in account takes over again" 'has "$out" "login is gone" && grep -q "^acct-" "$P/slot"'
+ccp use 1 >/dev/null; setcred tok-1
+ccp watch --once --at 99 >/dev/null
+ok "watch: once it is signed in again the note that its login was gone is dropped" '[ ! -e "$P/gone" ] && ! grep -q "^acct-" "$P/slot" 2>/dev/null'
+rm -f "$P/benched" "$P/asked" "$P/stuck" "$P/slot" "$P/moved" "$P/gone"; setcred tok-1
+
 # #1's own address while its login is kept aside: Claude Code soon names the lent account in ~/.claude.json
 rm -f "$P/stash-email"; cp "$HOME/.claude.json.usage" "$HOME/.claude.json"
 ccp use 3 >/dev/null

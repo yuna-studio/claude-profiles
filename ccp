@@ -11,7 +11,7 @@
 #
 # Works with bash 3.2 (stock macOS). https://github.com/yuna-studio/claude-profiles  ·  MIT
 set -u
-VERSION="0.7.4"
+VERSION="0.7.5"
 CCP_HOME="${CCP_HOME:-$HOME/.claude-profiles}"
 BASE="${CCP_BASE:-$HOME/.claude}"   # the default profile's folder: what other profiles share from
 TAB="$(printf '\t')"
@@ -704,8 +704,15 @@ else:
     save(held, h)
 if to == "default":
     s = load(STASH)
-    if not oauth(s).get("accessToken"):
+    if s is None:
         stop("#1's own sign-in is not kept anywhere; sign #1 in again with: ccp login 1")
+    if not oauth(s).get("accessToken"):   # it was gone when ccp moved off it (signed out, or past its time limit): it goes back as it is,
+        print("ccp: #1 is not signed in; sign it in again with: ccp login 1", file=sys.stderr)   # so that signing in lands in ~/.claude and not on the lent login
+        try:   # ccp watch leaves it in use for a while (GONE_WAIT): time to sign in before it moves to a signed-in account again
+            with open(os.path.join(HOME_DIR, "gone"), "w") as f:
+                f.write(f"default\t{int(__import__('time').time())}\n")
+        except OSError:
+            pass
     slot["claudeAiOauth"] = oauth(s)   # only the Claude login: MCP sign-ins in ~/.claude stay as they are
     save("default", slot)
     drop(STASH)
@@ -1428,6 +1435,7 @@ HIT = os.environ.get("CCP_LIMIT_HIT") == "1"                 # a session just hi
 
 EXPIRED = ("needs renewal", "sign-in expired")   # an access token that ran out (older ccp wrote the second)
 IDLE_EVERY = float(os.environ.get("CCP_IDLE_EVERY") or 300)   # seconds between asking about an account that is not in use (0: every round)
+GONE_WAIT = float(os.environ.get("CCP_GONE_WAIT") or 900)   # seconds an account whose login is gone is left in use after someone went back to it by hand
 
 
 def fetch_retry(row, tries=2):
@@ -1717,6 +1725,22 @@ def watch():
         if lu is None or lu >= min(at, 95):   # read when it started). It cannot be asked now: the limit error is the evidence,
             full[cur] = {"name": "5-hour", "used": 100.0, "resets": None}   # unless its last numbers were low
     moved, _, mfree = read("moved").partition("\t")   # the account it first switched from, and when that one frees up
+    gone, _, gone_at = read("gone").strip().partition("\t")   # the account whose login was found gone, and when ccp acted on it
+    if by[cur]["error"] == "not logged in":   # signed out, or its login reached its time limit and Claude Code could not renew it
+        if gone != cur or not gone_at.isdigit() or now - int(gone_at) > GONE_WAIT:   # going back to it by hand is left alone for a while: time to sign in
+            write("gone", f"{cur}\t{int(now)}\n")
+            again = f"sign in again: ccp use {by[cur]['n']}, then claude auth login"
+            to = next((r["id"] for r in results if r["id"] != cur and r["lendable"] and r["error"] != "not logged in"), None)
+            if to:   # even a full one: it answers until its limit, a login that is gone answers nothing
+                use(to)
+                if to == moved:
+                    remove("moved")
+                tell(f"{name(cur)}'s login is gone ({again}). Claude Code now uses {name(to)}'s login; sessions stay where they are.")
+            elif gone != cur:
+                tell(f"{name(cur)}'s login is gone and no other account is signed in ({again}).")
+        return
+    if gone and (gone not in by or by[gone]["error"] != "not logged in"):
+        remove("gone")
     if cur in full:
         l = full[cur]
         to = next((r["id"] for r in results if r["id"] != cur and room(r, True)), None)
