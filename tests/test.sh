@@ -350,6 +350,14 @@ ok "watch: left on the account whose login is gone for too long, a signed-in acc
 ccp use 1 >/dev/null; setcred tok-1
 ccp watch --once --at 99 >/dev/null
 ok "watch: once it is signed in again the note that its login was gone is dropped" '[ ! -e "$P/gone" ] && ! grep -q "^acct-" "$P/slot" 2>/dev/null'
+for a in 2 3 4 5; do [ ! -d "$P/acct-$a" ] || cp "$P/acct-$a/.credentials.json" "$T/keep-$a" 2>/dev/null || :; done
+for a in 2 3 4; do [ ! -e "$T/keep-$a" ] || echo "{\"claudeAiOauth\":{\"accessToken\":\"tok-full2\",\"refreshToken\":\"rt-$a\",\"expiresAt\":$future}}" > "$P/acct-$a/.credentials.json"; done
+printf 'acct-5\t5-hour 2%%, week 40%%\t5h:2:4070908800 wk:40:4070908800\t%s\texpired\n' "$(date +%s)" > "$P/seen"   # its token ran out, its last numbers had room
+rm -f "$P/asked" "$P/gone" "$P/benched"; echo '{"claudeAiOauth":{"refreshToken":"","expiresAt":0}}' > "$HOME/.claude/.credentials.json"
+out="$(ccp watch --once --at 99)"
+ok "watch: when the login in use is gone, an account with room comes before a full one that is higher in the list" 'has "$out" "login is gone" && has "$out" "Claude Code now uses #4" && grep -q "^acct-5" "$P/slot"'
+ccp use 1 >/dev/null
+for a in 2 3 4 5; do [ ! -e "$T/keep-$a" ] || cp "$T/keep-$a" "$P/acct-$a/.credentials.json"; done
 rm -f "$P/benched" "$P/asked" "$P/stuck" "$P/slot" "$P/moved" "$P/gone"; setcred tok-1
 
 # #1's own address while its login is kept aside: Claude Code soon names the lent account in ~/.claude.json

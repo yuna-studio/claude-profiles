@@ -1763,7 +1763,8 @@ def watch():
         if gone != cur or not gone_at.isdigit() or now - int(gone_at) > GONE_WAIT:   # going back to it by hand is left alone for a while: time to sign in
             write("gone", f"{cur}\t{int(now)}\n")
             again = f"sign in again: ccp use {by[cur]['n']}, then claude auth login"
-            to = next((r["id"] for r in results if r["id"] != cur and r["lendable"] and r["error"] != "not logged in"), None)
+            there = [r for r in results if r["id"] != cur and r["lendable"] and r["error"] != "not logged in"]
+            to = next((r["id"] for r in there if room(r, True)), there[0]["id"] if there else None)   # one with room first
             if to:   # even a full one: it answers until its limit, a login that is gone answers nothing
                 use(to)
                 if to == moved:
