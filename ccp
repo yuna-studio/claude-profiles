@@ -11,7 +11,7 @@
 #
 # Works with bash 3.2 (stock macOS). https://github.com/yuna-studio/claude-profiles  ·  MIT
 set -u
-VERSION="0.7.5"
+VERSION="0.7.6"
 CCP_HOME="${CCP_HOME:-$HOME/.claude-profiles}"
 BASE="${CCP_BASE:-$HOME/.claude}"   # the default profile's folder: what other profiles share from
 TAB="$(printf '\t')"
@@ -379,16 +379,27 @@ cmd__respawn() {   # ccp _respawn <pid> <short id>: wait until that background s
     if [ "$n" -lt 60 ]; then sleep 1; else sleep 5; fi   # a long job: look less often
   done
   kill -0 "$pid" 2>/dev/null || return 0   # it ended on its own
-  local cut=0 sid; sid="$(session_info "$BASE/sessions/$pid.json" | cut -f1)"
-  if [ "$(conf continue)" = on ] && [ -n "$sid" ] && cut_off "$sid"; then cut=1; fi   # before the restart rewrites anything
+  local cut=0 lim=0 err sid; sid="$(session_info "$BASE/sessions/$pid.json" | cut -f1)"
+  if [ -n "$sid" ] && cut_off "$sid"; then lim=1; [ "$(conf continue)" = on ] && cut=1; fi   # before the restart rewrites anything
   keep_name "$short" "$pid"
-  if (unset CLAUDE_CONFIG_DIR; "$c" respawn "$short") >/dev/null 2>&1; then
+  if err="$( (unset CLAUDE_CONFIG_DIR; "$c" respawn "$short") 2>&1 )"; then
     say "$(date '+%F %T') $short: restarted in place on $(label "$(holder)")'s login"
     if [ "$cut" = 1 ]; then
       if nudge "$short" "$pid" "$c"; then say "$(date '+%F %T') $short: the limit had cut it off; asked it to go on"
       else say "$(date '+%F %T') $short: the limit had cut it off; could not reach it to go on (type: continue)"; fi
     fi
-  else say "$(date '+%F %T') $short: claude respawn failed; it switches when its token runs out"; fi
+  else
+    # Claude Code starts a session in the home folder only from a terminal ("Workspace not trusted"). One the limit cut off can do
+    # nothing until then: stop it (the conversation is kept), and opening it in the list starts it on the new login
+    case "$lim $err" in
+      "1 "*"not trusted"*)
+        if (unset CLAUDE_CONFIG_DIR; "$c" stop "$short") >/dev/null 2>&1; then
+          say "$(date '+%F %T') $short: Claude Code restarts a home-folder session only from a terminal; stopped it, open it from the list to go on with $(label "$(holder)")'s login"
+          return 0
+        fi ;;
+    esac
+    say "$(date '+%F %T') $short: claude respawn failed ($(printf '%s' "${err:-no reason given}" | head -1 | cut -c1-160)); it switches when its token runs out"
+  fi
 }
 
 cut_off() {   # cut_off <sessionId>: the last answer in that conversation is the usage-limit error

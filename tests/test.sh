@@ -23,6 +23,7 @@ case "${1:-}" in   # background sessions: stop, --bg --resume, agents
         echo "bg-resume $3 CONFIG=${CLAUDE_CONFIG_DIR:-unset} FLAGS=${*:4}" >> "$HOME/stub.log"; echo "${3%%-*}" >> "$cfg/stub-agents"
         echo "backgrounded · ${3%%-*}"; exit 0 ;;
   respawn) echo "respawn $2 CONFIG=${CLAUDE_CONFIG_DIR:-unset}" >> "$HOME/stub.log"
+           [ -f "$cfg/respawn-untrusted" ] && { echo "Workspace not trusted. The home directory is trusted one session at a time" >&2; exit 1; }
            [ -f "$cfg/respawn-$2.sh" ] && /bin/bash "$cfg/respawn-$2.sh"; exit 0 ;;   # a test's own: the same session, a new process
   daemon) echo "daemon ${*:2} CONFIG=${CLAUDE_CONFIG_DIR:-unset}" >> "$HOME/stub.log"
           dp="$(cat "$HOME/daemon-pid" 2>/dev/null || echo 4242)"
@@ -599,6 +600,19 @@ ok "continue: and says so in the log" 'grep -q "ffff1111: the limit had cut it o
 pkill -f "STUB_SID=ffff1111" 2>/dev/null; kill "$UDS" 2>/dev/null; wait "$UDS" 2>/dev/null
 for p in $(cat "$HOME/.claude/stub-agents.json" | python3 -c 'import json,sys;[print(x["pid"]) for x in json.load(sys.stdin)]'); do kill "$p" 2>/dev/null; done
 rm -f "$HOME/.claude/stub-agents.json" "$HOME/.claude/respawn-ffff1111.sh"; ccp use 1 >/dev/null
+
+# a session in the home folder: claude respawn refuses it ("Workspace not trusted"), so ccp says why; one the limit cut off is stopped
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}' > "$HOME/.claude/projects/-home/ffff2222-0000.jsonl"
+cp "$HOME/.claude/projects/-home/ffff1111-0000.jsonl" "$HOME/.claude/projects/-home/ffff3333-0000.jsonl"
+STUB_KIND=bg STUB_SID=ffff2222-0000 STUB_TICKS=150 "$CCP_CLAUDE" --stay > /dev/null 2>&1 & H2=$!
+STUB_KIND=bg STUB_SID=ffff3333-0000 STUB_TICKS=150 "$CCP_CLAUDE" --stay > /dev/null 2>&1 & H3=$!
+sleep 0.3; touch "$HOME/.claude/respawn-untrusted"; rm -rf "$P/respawning"; rm -f "$HOME/stub.log" "$P/respawn.log"
+printf '[{"pid": %s, "id": "ffff2222", "kind": "background", "status": "idle"}, {"pid": %s, "id": "ffff3333", "kind": "background", "status": "idle"}]\n' "$H2" "$H3" > "$HOME/.claude/stub-agents.json"
+ccp use 3 >/dev/null
+i=0; while [ "$(grep -c . "$P/respawn.log" 2>/dev/null || true)" != 2 ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+ok "respawn refused: the log says why, and a session that still works is left alone" 'grep -q "ffff2222: claude respawn failed (Workspace not trusted" "$P/respawn.log" && ! grep -q "^stop ffff2222" "$HOME/stub.log"'
+ok "respawn refused: one the limit cut off is stopped, to go on when it is opened" 'grep -q "^stop ffff3333 CONFIG=unset" "$HOME/stub.log" && grep -q "ffff3333: .*open it from the list to go on with #3" "$P/respawn.log"'
+kill "$H2" "$H3" 2>/dev/null; rm -f "$HOME/.claude/stub-agents.json" "$HOME/.claude/respawn-untrusted"; ccp use 1 >/dev/null
 
 # ccp config: when to switch, whether sessions restart, whether a cut-off one goes on, the status line; all on by default
 out="$(ccp config)"
