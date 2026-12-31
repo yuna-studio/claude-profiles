@@ -23,6 +23,7 @@ case "${1:-}" in   # background sessions: stop, --bg --resume, agents
         echo "bg-resume $3 CONFIG=${CLAUDE_CONFIG_DIR:-unset} FLAGS=${*:4}" >> "$HOME/stub.log"; echo "${3%%-*}" >> "$cfg/stub-agents"
         echo "backgrounded · ${3%%-*}"; exit 0 ;;
   respawn) echo "respawn $2 CONFIG=${CLAUDE_CONFIG_DIR:-unset}" >> "$HOME/stub.log"
+           [ -f "$cfg/respawn-untrusted" ] && { echo "Workspace not trusted. The home directory is trusted one session at a time" >&2; exit 1; }
            [ -f "$cfg/respawn-$2.sh" ] && /bin/bash "$cfg/respawn-$2.sh"; exit 0 ;;   # a test's own: the same session, a new process
   daemon) echo "daemon ${*:2} CONFIG=${CLAUDE_CONFIG_DIR:-unset}" >> "$HOME/stub.log"
           dp="$(cat "$HOME/daemon-pid" 2>/dev/null || echo 4242)"
@@ -335,6 +336,30 @@ ok "watch: an expired sign-in whose last numbers were full is not lent (Claude C
 ccp use 1 >/dev/null; cp "$T/cred4c" "$P/acct-4/.credentials.json"; cp "$T/cred5" "$P/acct-5/.credentials.json"
 rm -f "$P/benched" "$P/asked" "$P/stuck" "$P/slot" "$P/moved"; setcred tok-1
 
+# the login in use is gone (signed out, or it reached its time limit and Claude Code could not renew it): nothing answers
+# there, so a signed-in account takes over, and going back by hand to sign in again is left alone for a while
+ccp watch --once --at 99 >/dev/null
+echo '{"claudeAiOauth":{"refreshToken":"","expiresAt":0}}' > "$HOME/.claude/.credentials.json"
+out="$(ccp watch --once --at 99)"
+ok "watch: when the login in use is gone, a signed-in account takes over and it says how to sign in again" 'has "$out" "#1 me@x.com'"'"'s login is gone (sign in again: ccp use 1, then claude auth login)" && has "$out" "Claude Code now uses #" && grep -q "^acct-" "$P/slot"'
+ccp use 1 >/dev/null
+out="$(ccp watch --once --at 99)"
+ok "watch: going back by hand to the account whose login is gone is left alone (time to sign in again)" '! grep -q "^acct-" "$P/slot" 2>/dev/null && ! has "$out" "now uses" 2>/dev/null'
+out="$(CCP_GONE_WAIT=-1 ccp watch --once --at 99)"
+ok "watch: left on the account whose login is gone for too long, a signed-in account takes over again" 'has "$out" "login is gone" && grep -q "^acct-" "$P/slot"'
+ccp use 1 >/dev/null; setcred tok-1
+ccp watch --once --at 99 >/dev/null
+ok "watch: once it is signed in again the note that its login was gone is dropped" '[ ! -e "$P/gone" ] && ! grep -q "^acct-" "$P/slot" 2>/dev/null'
+for a in 2 3 4 5; do [ ! -d "$P/acct-$a" ] || cp "$P/acct-$a/.credentials.json" "$T/keep-$a" 2>/dev/null || :; done
+for a in 2 3 4; do [ ! -e "$T/keep-$a" ] || echo "{\"claudeAiOauth\":{\"accessToken\":\"tok-full2\",\"refreshToken\":\"rt-$a\",\"expiresAt\":$future}}" > "$P/acct-$a/.credentials.json"; done
+printf 'acct-5\t5-hour 2%%, week 40%%\t5h:2:4070908800 wk:40:4070908800\t%s\texpired\n' "$(date +%s)" > "$P/seen"   # its token ran out, its last numbers had room
+rm -f "$P/asked" "$P/gone" "$P/benched"; echo '{"claudeAiOauth":{"refreshToken":"","expiresAt":0}}' > "$HOME/.claude/.credentials.json"
+out="$(ccp watch --once --at 99)"
+ok "watch: when the login in use is gone, an account with room comes before a full one that is higher in the list" 'has "$out" "login is gone" && has "$out" "Claude Code now uses #4" && grep -q "^acct-5" "$P/slot"'
+ccp use 1 >/dev/null
+for a in 2 3 4 5; do [ ! -e "$T/keep-$a" ] || cp "$T/keep-$a" "$P/acct-$a/.credentials.json"; done
+rm -f "$P/benched" "$P/asked" "$P/stuck" "$P/slot" "$P/moved" "$P/gone"; setcred tok-1
+
 # #1's own address while its login is kept aside: Claude Code soon names the lent account in ~/.claude.json
 rm -f "$P/stash-email"; cp "$HOME/.claude.json.usage" "$HOME/.claude.json"
 ccp use 3 >/dev/null
@@ -583,6 +608,32 @@ ok "continue: and says so in the log" 'grep -q "ffff1111: the limit had cut it o
 pkill -f "STUB_SID=ffff1111" 2>/dev/null; kill "$UDS" 2>/dev/null; wait "$UDS" 2>/dev/null
 for p in $(cat "$HOME/.claude/stub-agents.json" | python3 -c 'import json,sys;[print(x["pid"]) for x in json.load(sys.stdin)]'); do kill "$p" 2>/dev/null; done
 rm -f "$HOME/.claude/stub-agents.json" "$HOME/.claude/respawn-ffff1111.sh"; ccp use 1 >/dev/null
+
+# a session in the home folder: claude respawn refuses it ("Workspace not trusted"), so ccp says why; one the limit cut off is stopped
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}' > "$HOME/.claude/projects/-home/ffff2222-0000.jsonl"
+cp "$HOME/.claude/projects/-home/ffff1111-0000.jsonl" "$HOME/.claude/projects/-home/ffff3333-0000.jsonl"
+STUB_KIND=bg STUB_SID=ffff2222-0000 STUB_TICKS=150 "$CCP_CLAUDE" --stay > /dev/null 2>&1 & H2=$!
+STUB_KIND=bg STUB_SID=ffff3333-0000 STUB_TICKS=150 "$CCP_CLAUDE" --stay > /dev/null 2>&1 & H3=$!
+sleep 0.3; touch "$HOME/.claude/respawn-untrusted"; rm -rf "$P/respawning"; rm -f "$HOME/stub.log" "$P/respawn.log"
+printf '[{"pid": %s, "id": "ffff2222", "kind": "background", "status": "idle"}, {"pid": %s, "id": "ffff3333", "kind": "background", "status": "idle"}]\n' "$H2" "$H3" > "$HOME/.claude/stub-agents.json"
+ccp use 3 >/dev/null
+i=0; while [ "$(grep -c . "$P/respawn.log" 2>/dev/null || true)" != 2 ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+ok "respawn refused: the log says why, and a session that still works is left alone" 'grep -q "ffff2222: claude respawn failed (Workspace not trusted" "$P/respawn.log" && ! grep -q "^stop ffff2222" "$HOME/stub.log"'
+ok "respawn refused: one the limit cut off is stopped, to go on when it is opened" 'grep -q "^stop ffff3333 CONFIG=unset" "$HOME/stub.log" && grep -q "ffff3333: .*open it from the list to go on with #3" "$P/respawn.log"'
+kill "$H2" "$H3" 2>/dev/null; rm -f "$HOME/.claude/stub-agents.json" "$HOME/.claude/respawn-untrusted"; ccp use 1 >/dev/null
+
+# commands still running in the background: a session the limit cut off gives them a while, one that still works gives them their time
+STUB_KIND=bg STUB_SID=ffff2222-0000 STUB_TICKS=150 "$CCP_CLAUDE" --stay > /dev/null 2>&1 & H2=$!
+STUB_KIND=bg STUB_SID=ffff3333-0000 STUB_TICKS=150 "$CCP_CLAUDE" --stay > /dev/null 2>&1 & H3=$!
+sleep 0.3; rm -rf "$P/respawning"; rm -f "$HOME/stub.log" "$P/respawn.log"
+for j in ffff2222 ffff3333; do mkdir -p "$HOME/.claude/jobs/$j"; echo '{"inFlight": {"tasks": 2, "queued": 0}}' > "$HOME/.claude/jobs/$j/state.json"; done
+printf '[{"pid": %s, "id": "ffff2222", "kind": "background", "status": "idle"}, {"pid": %s, "id": "ffff3333", "kind": "background", "status": "idle"}]\n' "$H2" "$H3" > "$HOME/.claude/stub-agents.json"
+CCP_BUSY_WAIT=2 ccp use 3 >/dev/null
+i=0; while ! grep -q "ffff3333: restarted" "$P/respawn.log" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+sleep 2
+ok "busy: a session the limit cut off restarts after a while, though its background commands still run" 'grep -q "ffff3333: restarted in place on #3.*were stopped" "$P/respawn.log"'
+ok "busy: one that still works is left to finish them" '! grep -q "ffff2222" "$P/respawn.log" && ! grep -q "^respawn ffff2222" "$HOME/stub.log"'
+kill "$H2" "$H3" 2>/dev/null; rm -rf "$HOME/.claude/stub-agents.json" "$HOME/.claude/jobs/ffff2222" "$HOME/.claude/jobs/ffff3333"; ccp use 1 >/dev/null
 
 # ccp config: when to switch, whether sessions restart, whether a cut-off one goes on, the status line; all on by default
 out="$(ccp config)"

@@ -11,7 +11,7 @@
 #
 # Works with bash 3.2 (stock macOS). https://github.com/yuna-studio/claude-profiles  ·  MIT
 set -u
-VERSION="0.7.4"
+VERSION="0.7.6"
 CCP_HOME="${CCP_HOME:-$HOME/.claude-profiles}"
 BASE="${CCP_BASE:-$HOME/.claude}"   # the default profile's folder: what other profiles share from
 TAB="$(printf '\t')"
@@ -368,54 +368,87 @@ EOF
 }
 
 cmd__respawn() {   # ccp _respawn <pid> <short id>: wait until that background session is idle, then restart it in place
-  local pid="$1" short="$2" n=0 st c
+  local pid="$1" short="$2" n=0 st c sid since="" left=0
   # shellcheck disable=SC2064  # expanded now on purpose: the locals are gone when the trap runs
   trap "rmdir $(printf '%q' "$CCP_HOME/respawning/$short") 2>/dev/null" EXIT   # respawn_running's lock
   c="$(real_claude)" || exit 1
   while kill -0 "$pid" 2>/dev/null; do   # the turn ends first, and the work it left running in the background
     st="$(session_info "$BASE/sessions/$pid.json" | cut -f2)"
-    case "$st" in ""|idle) job_busy "$BASE" "$short" || break ;; esac
+    case "$st" in
+      ""|idle) job_busy "$BASE" "$short" || break
+        # the limit cut it off while commands it started still run: it cannot use what they bring until it is on the new login,
+        # so they get CCP_BUSY_WAIT seconds to finish, not a day
+        [ -n "$since" ] || since="$(date +%s)"
+        if [ $(($(date +%s) - since)) -ge "${CCP_BUSY_WAIT:-600}" ]; then
+          sid="$(session_info "$BASE/sessions/$pid.json" | cut -f1)"
+          if [ -n "$sid" ] && cut_off "$sid"; then left=1; break; fi
+          since="$(date +%s)"
+        fi ;;
+      *) since="" ;;
+    esac
     n=$((n + 1)); [ "$n" -lt 17300 ] || { say "$(date '+%F %T') $short: still busy after a day; it switches when its token runs out"; return 1; }
     if [ "$n" -lt 60 ]; then sleep 1; else sleep 5; fi   # a long job: look less often
   done
   kill -0 "$pid" 2>/dev/null || return 0   # it ended on its own
-  local cut=0 sid; sid="$(session_info "$BASE/sessions/$pid.json" | cut -f1)"
-  if [ "$(conf continue)" = on ] && [ -n "$sid" ] && cut_off "$sid"; then cut=1; fi   # before the restart rewrites anything
+  local cut=0 lim=0 err; sid="$(session_info "$BASE/sessions/$pid.json" | cut -f1)"
+  if [ -n "$sid" ] && cut_off "$sid"; then lim=1; [ "$(conf continue)" = on ] && cut=1; fi   # before the restart rewrites anything
   keep_name "$short" "$pid"
-  if (unset CLAUDE_CONFIG_DIR; "$c" respawn "$short") >/dev/null 2>&1; then
-    say "$(date '+%F %T') $short: restarted in place on $(label "$(holder)")'s login"
+  if err="$( (unset CLAUDE_CONFIG_DIR; "$c" respawn "$short") 2>&1 )"; then
+    say "$(date '+%F %T') $short: restarted in place on $(label "$(holder)")'s login$([ "$left" = 0 ] || printf '%s' "; commands it still had running in the background were stopped")"
     if [ "$cut" = 1 ]; then
-      if nudge "$short" "$pid" "$c"; then say "$(date '+%F %T') $short: the limit had cut it off; asked it to go on"
+      if nudge "$short" "$pid" "$c" "$left"; then say "$(date '+%F %T') $short: the limit had cut it off; asked it to go on"
       else say "$(date '+%F %T') $short: the limit had cut it off; could not reach it to go on (type: continue)"; fi
     fi
-  else say "$(date '+%F %T') $short: claude respawn failed; it switches when its token runs out"; fi
+  else
+    # Claude Code starts a session in the home folder only from a terminal ("Workspace not trusted"). One the limit cut off can do
+    # nothing until then: stop it (the conversation is kept), and opening it in the list starts it on the new login
+    case "$lim $err" in
+      "1 "*"not trusted"*)
+        if (unset CLAUDE_CONFIG_DIR; "$c" stop "$short") >/dev/null 2>&1; then
+          say "$(date '+%F %T') $short: Claude Code restarts a home-folder session only from a terminal; stopped it, open it from the list to go on with $(label "$(holder)")'s login"
+          return 0
+        fi ;;
+    esac
+    say "$(date '+%F %T') $short: claude respawn failed ($(printf '%s' "${err:-no reason given}" | head -1 | cut -c1-160)); it switches when its token runs out"
+  fi
 }
 
 cut_off() {   # cut_off <sessionId>: the last answer in that conversation is the usage-limit error
   python3 - "$BASE/projects" "$1" <<'PY' 2>/dev/null
 import glob, json, os, sys
 files = glob.glob(os.path.join(sys.argv[1], "*", sys.argv[2] + ".jsonl"))
-last = None
-for line in open(files[0]) if files else []:
-    try:
-        d = json.loads(line)
-    except ValueError:
-        continue
-    if d.get("type") in ("user", "assistant") and not d.get("isMeta"):
-        last = d
+last, size, back = None, os.path.getsize(files[0]) if files else 0, 1 << 20
+while size and last is None:   # from the end: a long conversation is over a gigabyte
+    with open(files[0], "rb") as f:
+        f.seek(max(0, size - back))
+        rows = f.read().split(b"\n")
+    for line in rows if back >= size else rows[1:]:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") in ("user", "assistant") and not d.get("isMeta"):
+            last = d
+    if back >= size:
+        break
+    back *= 8
 sys.exit(0 if last and last.get("type") == "assistant" and last.get("isApiErrorMessage") and last.get("error") == "rate_limit" else 1)
 PY
 }
 
-nudge() {   # nudge <short id> <old pid> <claude>: once the restarted session is up, ask it to go on, through its own inbox (the
+nudge() {   # nudge <short id> <old pid> <claude> [1: background commands were stopped]: once the restarted session is up, ask it to go on, through its own inbox (the
             # local socket Claude Code sessions message each other on); it comes in as a teammate's request
   local ko=""; case "${CCP_LANG:-${LC_ALL:-${LANG:-}}}" in ko*) ko=1 ;; esac   # not inside $(…): bash 3.2 misreads a case there
-  CCP_NUDGE_KO="$ko" python3 - "$BASE" "$1" "$2" "$3" <<'PY' 2>/dev/null
+  CCP_NUDGE_KO="$ko" python3 - "$BASE" "$1" "$2" "$3" "${4:-0}" <<'PY' 2>/dev/null
 import glob, json, os, socket, subprocess, sys, time
-base, short, old, claude = sys.argv[1:]
+base, short, old, claude, left = sys.argv[1:]
 text = ("ccp: 사용 한도에 걸려 끊겼던 작업을 이어서 계속해 주세요. (사용자가 켜 둔 자동 이어하기예요. ccp 가 다른 계정으로 바꾸고 이 세션을 다시 띄웠어요.)"
         if os.environ.get("CCP_NUDGE_KO") else
         "ccp: the usage limit cut your last answer short. Please continue where you left off. (Automatic continue, turned on by your user: ccp switched to another account and restarted this session.)")
+if left == "1":
+    text += (" 뒤에서 돌리던 명령은 다시 띄우면서 멈췄으니, 필요한 것은 상태를 확인하고 다시 돌려 주세요."
+             if os.environ.get("CCP_NUDGE_KO") else
+             " Commands you had running in the background were stopped by the restart: check what they did and run again what is still needed.")
 env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
 end = time.time() + 120
 while time.time() < end:
@@ -704,8 +737,15 @@ else:
     save(held, h)
 if to == "default":
     s = load(STASH)
-    if not oauth(s).get("accessToken"):
+    if s is None:
         stop("#1's own sign-in is not kept anywhere; sign #1 in again with: ccp login 1")
+    if not oauth(s).get("accessToken"):   # it was gone when ccp moved off it (signed out, or past its time limit): it goes back as it is,
+        print("ccp: #1 is not signed in; sign it in again with: ccp login 1", file=sys.stderr)   # so that signing in lands in ~/.claude and not on the lent login
+        try:   # ccp watch leaves it in use for a while (GONE_WAIT): time to sign in before it moves to a signed-in account again
+            with open(os.path.join(HOME_DIR, "gone"), "w") as f:
+                f.write(f"default\t{int(__import__('time').time())}\n")
+        except OSError:
+            pass
     slot["claudeAiOauth"] = oauth(s)   # only the Claude login: MCP sign-ins in ~/.claude stay as they are
     save("default", slot)
     drop(STASH)
@@ -1428,6 +1468,7 @@ HIT = os.environ.get("CCP_LIMIT_HIT") == "1"                 # a session just hi
 
 EXPIRED = ("needs renewal", "sign-in expired")   # an access token that ran out (older ccp wrote the second)
 IDLE_EVERY = float(os.environ.get("CCP_IDLE_EVERY") or 300)   # seconds between asking about an account that is not in use (0: every round)
+GONE_WAIT = float(os.environ.get("CCP_GONE_WAIT") or 900)   # seconds an account whose login is gone is left in use after someone went back to it by hand
 
 
 def fetch_retry(row, tries=2):
@@ -1717,6 +1758,23 @@ def watch():
         if lu is None or lu >= min(at, 95):   # read when it started). It cannot be asked now: the limit error is the evidence,
             full[cur] = {"name": "5-hour", "used": 100.0, "resets": None}   # unless its last numbers were low
     moved, _, mfree = read("moved").partition("\t")   # the account it first switched from, and when that one frees up
+    gone, _, gone_at = read("gone").strip().partition("\t")   # the account whose login was found gone, and when ccp acted on it
+    if by[cur]["error"] == "not logged in":   # signed out, or its login reached its time limit and Claude Code could not renew it
+        if gone != cur or not gone_at.isdigit() or now - int(gone_at) > GONE_WAIT:   # going back to it by hand is left alone for a while: time to sign in
+            write("gone", f"{cur}\t{int(now)}\n")
+            again = f"sign in again: ccp use {by[cur]['n']}, then claude auth login"
+            there = [r for r in results if r["id"] != cur and r["lendable"] and r["error"] != "not logged in"]
+            to = next((r["id"] for r in there if room(r, True)), there[0]["id"] if there else None)   # one with room first
+            if to:   # even a full one: it answers until its limit, a login that is gone answers nothing
+                use(to)
+                if to == moved:
+                    remove("moved")
+                tell(f"{name(cur)}'s login is gone ({again}). Claude Code now uses {name(to)}'s login; sessions stay where they are.")
+            elif gone != cur:
+                tell(f"{name(cur)}'s login is gone and no other account is signed in ({again}).")
+        return
+    if gone and (gone not in by or by[gone]["error"] != "not logged in"):
+        remove("gone")
     if cur in full:
         l = full[cur]
         to = next((r["id"] for r in results if r["id"] != cur and room(r, True)), None)
