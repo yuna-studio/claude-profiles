@@ -368,24 +368,35 @@ EOF
 }
 
 cmd__respawn() {   # ccp _respawn <pid> <short id>: wait until that background session is idle, then restart it in place
-  local pid="$1" short="$2" n=0 st c
+  local pid="$1" short="$2" n=0 st c sid since="" left=0
   # shellcheck disable=SC2064  # expanded now on purpose: the locals are gone when the trap runs
   trap "rmdir $(printf '%q' "$CCP_HOME/respawning/$short") 2>/dev/null" EXIT   # respawn_running's lock
   c="$(real_claude)" || exit 1
   while kill -0 "$pid" 2>/dev/null; do   # the turn ends first, and the work it left running in the background
     st="$(session_info "$BASE/sessions/$pid.json" | cut -f2)"
-    case "$st" in ""|idle) job_busy "$BASE" "$short" || break ;; esac
+    case "$st" in
+      ""|idle) job_busy "$BASE" "$short" || break
+        # the limit cut it off while commands it started still run: it cannot use what they bring until it is on the new login,
+        # so they get CCP_BUSY_WAIT seconds to finish, not a day
+        [ -n "$since" ] || since="$(date +%s)"
+        if [ $(($(date +%s) - since)) -ge "${CCP_BUSY_WAIT:-600}" ]; then
+          sid="$(session_info "$BASE/sessions/$pid.json" | cut -f1)"
+          if [ -n "$sid" ] && cut_off "$sid"; then left=1; break; fi
+          since="$(date +%s)"
+        fi ;;
+      *) since="" ;;
+    esac
     n=$((n + 1)); [ "$n" -lt 17300 ] || { say "$(date '+%F %T') $short: still busy after a day; it switches when its token runs out"; return 1; }
     if [ "$n" -lt 60 ]; then sleep 1; else sleep 5; fi   # a long job: look less often
   done
   kill -0 "$pid" 2>/dev/null || return 0   # it ended on its own
-  local cut=0 lim=0 err sid; sid="$(session_info "$BASE/sessions/$pid.json" | cut -f1)"
+  local cut=0 lim=0 err; sid="$(session_info "$BASE/sessions/$pid.json" | cut -f1)"
   if [ -n "$sid" ] && cut_off "$sid"; then lim=1; [ "$(conf continue)" = on ] && cut=1; fi   # before the restart rewrites anything
   keep_name "$short" "$pid"
   if err="$( (unset CLAUDE_CONFIG_DIR; "$c" respawn "$short") 2>&1 )"; then
-    say "$(date '+%F %T') $short: restarted in place on $(label "$(holder)")'s login"
+    say "$(date '+%F %T') $short: restarted in place on $(label "$(holder)")'s login$([ "$left" = 0 ] || printf '%s' "; commands it still had running in the background were stopped")"
     if [ "$cut" = 1 ]; then
-      if nudge "$short" "$pid" "$c"; then say "$(date '+%F %T') $short: the limit had cut it off; asked it to go on"
+      if nudge "$short" "$pid" "$c" "$left"; then say "$(date '+%F %T') $short: the limit had cut it off; asked it to go on"
       else say "$(date '+%F %T') $short: the limit had cut it off; could not reach it to go on (type: continue)"; fi
     fi
   else
@@ -406,27 +417,38 @@ cut_off() {   # cut_off <sessionId>: the last answer in that conversation is the
   python3 - "$BASE/projects" "$1" <<'PY' 2>/dev/null
 import glob, json, os, sys
 files = glob.glob(os.path.join(sys.argv[1], "*", sys.argv[2] + ".jsonl"))
-last = None
-for line in open(files[0]) if files else []:
-    try:
-        d = json.loads(line)
-    except ValueError:
-        continue
-    if d.get("type") in ("user", "assistant") and not d.get("isMeta"):
-        last = d
+last, size, back = None, os.path.getsize(files[0]) if files else 0, 1 << 20
+while size and last is None:   # from the end: a long conversation is over a gigabyte
+    with open(files[0], "rb") as f:
+        f.seek(max(0, size - back))
+        rows = f.read().split(b"\n")
+    for line in rows if back >= size else rows[1:]:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") in ("user", "assistant") and not d.get("isMeta"):
+            last = d
+    if back >= size:
+        break
+    back *= 8
 sys.exit(0 if last and last.get("type") == "assistant" and last.get("isApiErrorMessage") and last.get("error") == "rate_limit" else 1)
 PY
 }
 
-nudge() {   # nudge <short id> <old pid> <claude>: once the restarted session is up, ask it to go on, through its own inbox (the
+nudge() {   # nudge <short id> <old pid> <claude> [1: background commands were stopped]: once the restarted session is up, ask it to go on, through its own inbox (the
             # local socket Claude Code sessions message each other on); it comes in as a teammate's request
   local ko=""; case "${CCP_LANG:-${LC_ALL:-${LANG:-}}}" in ko*) ko=1 ;; esac   # not inside $(…): bash 3.2 misreads a case there
-  CCP_NUDGE_KO="$ko" python3 - "$BASE" "$1" "$2" "$3" <<'PY' 2>/dev/null
+  CCP_NUDGE_KO="$ko" python3 - "$BASE" "$1" "$2" "$3" "${4:-0}" <<'PY' 2>/dev/null
 import glob, json, os, socket, subprocess, sys, time
-base, short, old, claude = sys.argv[1:]
+base, short, old, claude, left = sys.argv[1:]
 text = ("ccp: 사용 한도에 걸려 끊겼던 작업을 이어서 계속해 주세요. (사용자가 켜 둔 자동 이어하기예요. ccp 가 다른 계정으로 바꾸고 이 세션을 다시 띄웠어요.)"
         if os.environ.get("CCP_NUDGE_KO") else
         "ccp: the usage limit cut your last answer short. Please continue where you left off. (Automatic continue, turned on by your user: ccp switched to another account and restarted this session.)")
+if left == "1":
+    text += (" 뒤에서 돌리던 명령은 다시 띄우면서 멈췄으니, 필요한 것은 상태를 확인하고 다시 돌려 주세요."
+             if os.environ.get("CCP_NUDGE_KO") else
+             " Commands you had running in the background were stopped by the restart: check what they did and run again what is still needed.")
 env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
 end = time.time() + 120
 while time.time() < end:

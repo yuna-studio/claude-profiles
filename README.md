@@ -156,7 +156,8 @@ one login would sign one of them out); it gets the freshest copy back when you s
 
 - **Background sessions** (`claude --bg`, the agent view): a running session holds the token it read until that runs out
   (hours), so `ccp use` restarts each one in place once it is idle, with `claude respawn` (same id, same conversation,
-  same list); a turn, a tool, a question or work it left running is never cut short. It also restarts Claude Code's
+  same list); a turn, a tool or a question is never cut short, and work it left running gets its time (10 minutes if the
+  limit has already cut that session off). It also restarts Claude Code's
   daemon with `claude daemon stop --keep-workers` (sessions keep running), so new background sessions start with the
   new login. The waiters log to `~/.claude-profiles/respawn.log`.
 - **A terminal session** started with `ccp run` (or `claude` after `ccp init`) while `ccp service` is on reopens the same
@@ -363,12 +364,16 @@ the new login. The conversation lives in a local file (`~/.claude/projects/<proj
    waiter (`ccp _respawn`) per session, detached so that it outlives ccp, and never two for one session (`respawning/<id>`).
 3. **Wait until idle:** until `~/.claude/sessions/<pid>.json` says idle and `~/.claude/jobs/<id>/state.json` lists no work it
    started (a build, a shell). It looks every second for the first minute, then every 5 seconds, for up to a day. A turn, a
-   tool, a question or work it left running is never cut short.
+   tool or a question is never cut short, and neither is work left running by a session that still works. A session the usage
+   limit has cut off cannot use what that work brings, so it is restarted after 10 minutes (`CCP_BUSY_WAIT` seconds) even if
+   something still runs; the message that asks it to go on says those commands were stopped.
 4. **Keep the name:** `claude respawn` starts a session from the options it was first launched with, so a name given later
    could be lost. Before the restart, ccp adds `--name <name>` to the restart options (`respawnFlags` in
    `jobs/<id>/state.json`). The name is **kept**, not changed.
 5. **Restart:** `claude respawn <id>`. The process is new (another pid); the session id, its place in the list, its name and
-   its conversation are the same.
+   its conversation are the same. Claude Code refuses this for a folder it trusts one session at a time, such as your home
+   folder: ccp writes the reason to the log and, if the limit had cut the session off, stops it (`claude stop`, the
+   conversation stays), so opening it from the list goes on with the new login. Start long sessions in a project folder.
 6. The log is `~/.claude-profiles/respawn.log`.
 
 ### 5. Terminal sessions (`ccp run`, or plain `claude` after `ccp init`)

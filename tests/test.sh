@@ -614,6 +614,19 @@ ok "respawn refused: the log says why, and a session that still works is left al
 ok "respawn refused: one the limit cut off is stopped, to go on when it is opened" 'grep -q "^stop ffff3333 CONFIG=unset" "$HOME/stub.log" && grep -q "ffff3333: .*open it from the list to go on with #3" "$P/respawn.log"'
 kill "$H2" "$H3" 2>/dev/null; rm -f "$HOME/.claude/stub-agents.json" "$HOME/.claude/respawn-untrusted"; ccp use 1 >/dev/null
 
+# commands still running in the background: a session the limit cut off gives them a while, one that still works gives them their time
+STUB_KIND=bg STUB_SID=ffff2222-0000 STUB_TICKS=150 "$CCP_CLAUDE" --stay > /dev/null 2>&1 & H2=$!
+STUB_KIND=bg STUB_SID=ffff3333-0000 STUB_TICKS=150 "$CCP_CLAUDE" --stay > /dev/null 2>&1 & H3=$!
+sleep 0.3; rm -rf "$P/respawning"; rm -f "$HOME/stub.log" "$P/respawn.log"
+for j in ffff2222 ffff3333; do mkdir -p "$HOME/.claude/jobs/$j"; echo '{"inFlight": {"tasks": 2, "queued": 0}}' > "$HOME/.claude/jobs/$j/state.json"; done
+printf '[{"pid": %s, "id": "ffff2222", "kind": "background", "status": "idle"}, {"pid": %s, "id": "ffff3333", "kind": "background", "status": "idle"}]\n' "$H2" "$H3" > "$HOME/.claude/stub-agents.json"
+CCP_BUSY_WAIT=2 ccp use 3 >/dev/null
+i=0; while ! grep -q "ffff3333: restarted" "$P/respawn.log" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+sleep 2
+ok "busy: a session the limit cut off restarts after a while, though its background commands still run" 'grep -q "ffff3333: restarted in place on #3.*were stopped" "$P/respawn.log"'
+ok "busy: one that still works is left to finish them" '! grep -q "ffff2222" "$P/respawn.log" && ! grep -q "^respawn ffff2222" "$HOME/stub.log"'
+kill "$H2" "$H3" 2>/dev/null; rm -rf "$HOME/.claude/stub-agents.json" "$HOME/.claude/jobs/ffff2222" "$HOME/.claude/jobs/ffff3333"; ccp use 1 >/dev/null
+
 # ccp config: when to switch, whether sessions restart, whether a cut-off one goes on, the status line; all on by default
 out="$(ccp config)"
 ok "config: every setting on by default, switching at 99%" 'has "$out" "at         99%" && has "$out" "respawn    on" && has "$out" "continue   on" && has "$out" "statusline on"'
